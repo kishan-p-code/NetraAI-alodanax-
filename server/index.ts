@@ -269,29 +269,68 @@ app.get('/api/heatmap', async (req, res) => {
       solution: 'Try a different year or a smaller city extent with clear scenes from both satellites.',
       landsatDate: thermalItem.properties?.datetime, sentinelDate: vegetationItem.properties?.datetime });
     const quantile = (values: number[], fraction: number) => { const sorted = [...values].sort((a, b) => a - b); const index = (sorted.length - 1) * fraction; const floor = Math.floor(index); return sorted[floor] + (sorted[Math.ceil(index)] - sorted[floor]) * (index - floor); };
-    const heatThresholdCelsius = quantile(cells.map((cell) => cell.properties.lstCelsius!), 0.75);
+    const lstValues = cells.map((cell) => cell.properties.lstCelsius!);
+    const minHeatCelsius = Math.min(...lstValues);
+    const coolThresholdCelsius = quantile(lstValues, 0.25);
+    const moderateThresholdCelsius = quantile(lstValues, 0.55);
+    const heatThresholdCelsius = quantile(lstValues, 0.75);
+    const extremeThresholdCelsius = quantile(lstValues, 0.80);
     const ndviThreshold = quantile(cells.map((cell) => cell.properties.ndvi!), 0.5);
-    const maxHeatCelsius = Math.max(...cells.map((cell) => cell.properties.lstCelsius!));
-    const ranked = cells.map((cell) => ({ ...cell, properties: { ...cell.properties,
-      highHeat: cell.properties.lstCelsius! > heatThresholdCelsius,
-      heatIntensity: Math.max(0, Math.min(1, (cell.properties.lstCelsius! - heatThresholdCelsius) / Math.max(0.1, maxHeatCelsius - heatThresholdCelsius))),
-      lowVegetation: cell.properties.ndvi! < ndviThreshold,
-      prioritySignal: cell.properties.lstCelsius! > heatThresholdCelsius && cell.properties.ndvi! < ndviThreshold,
-      plantationCandidate: cell.properties.lstCelsius! > heatThresholdCelsius && (cell.properties.openLandPct || 0) >= 30,
-    } })).sort((a, b) => Number(b.properties.prioritySignal) - Number(a.properties.prioritySignal) || b.properties.lstCelsius! - a.properties.lstCelsius!);
+    const maxHeatCelsius = Math.max(...lstValues);
+    const classifyHeatLevel = (lst: number): 'cool' | 'moderate' | 'hot' | 'extreme' => {
+      if (maxHeatCelsius - minHeatCelsius < 0.2) return lst >= 35 ? 'extreme' : lst >= 28 ? 'hot' : lst >= 20 ? 'moderate' : 'cool';
+      if (lst <= coolThresholdCelsius) return 'cool';
+      if (lst <= moderateThresholdCelsius) return 'moderate';
+      if (lst <= extremeThresholdCelsius) return 'hot';
+      return 'extreme';
+    };
+    const ranked = cells.map((cell) => {
+      const ring = cell.geometry.coordinates[0];
+      const pts = ring.slice(0, -1);
+      const centerLat = Number((pts.reduce((s, p) => s + p[1], 0) / Math.max(1, pts.length)).toFixed(6));
+      const centerLon = Number((pts.reduce((s, p) => s + p[0], 0) / Math.max(1, pts.length)).toFixed(6));
+      const lst = cell.properties.lstCelsius!;
+      const ndvi = cell.properties.ndvi!;
+      const openPct = cell.properties.openLandPct ?? 25;
+      const heatNorm = Math.max(0, Math.min(1, (lst - minHeatCelsius) / Math.max(0.5, maxHeatCelsius - minHeatCelsius)));
+      const vegDeficit = Math.max(0, Math.min(1, (0.45 - ndvi) / 0.45));
+      const openNorm = Math.max(0, Math.min(1, openPct / 60));
+      const plantingScore = Math.round((heatNorm * 0.48 + vegDeficit * 0.30 + openNorm * 0.22) * 100);
+      const heatLevel = classifyHeatLevel(lst);
+      const highHeat = heatLevel === 'hot' || heatLevel === 'extreme' || lst > heatThresholdCelsius;
+      const plantationCandidate = (heatLevel === 'extreme' || heatLevel === 'hot') && (cell.properties.openLandPct || 0) >= 25;
+      return { ...cell, properties: { ...cell.properties,
+        centerLat,
+        centerLon,
+        heatLevel,
+        plantingScore,
+        highHeat,
+        heatIntensity: Math.max(0, Math.min(1, (lst - minHeatCelsius) / Math.max(0.5, maxHeatCelsius - minHeatCelsius))),
+        lowVegetation: ndvi < ndviThreshold,
+        prioritySignal: highHeat && ndvi < ndviThreshold,
+        plantationCandidate,
+      } };
+    }).sort((a, b) => b.properties.plantingScore - a.properties.plantingScore || b.properties.lstCelsius! - a.properties.lstCelsius!);
     const totalLstPixels = ranked.reduce((sum, cell) => sum + cell.properties.lstPixelCount, 0);
     const totalNdviPixels = ranked.reduce((sum, cell) => sum + cell.properties.ndviPixelCount, 0);
     const weighted = (value: 'lstCelsius' | 'ndvi', count: 'lstPixelCount' | 'ndviPixelCount') => ranked.reduce((sum, cell) => sum + cell.properties[value]! * cell.properties[count], 0) / Math.max(1, ranked.reduce((sum, cell) => sum + cell.properties[count], 0));
     const result = { available: true, geojson: { type: 'FeatureCollection', features: ranked }, gridCellCount: ranked.length,
       pixelCounts: { lst: totalLstPixels, ndvi: totalNdviPixels }, meanLstCelsius: Number(weighted('lstCelsius', 'lstPixelCount').toFixed(2)), meanNdvi: Number(weighted('ndvi', 'ndviPixelCount').toFixed(3)),
       heatThresholdCelsius: Number(heatThresholdCelsius.toFixed(2)), ndviThreshold: Number(ndviThreshold.toFixed(3)),
+      heatThresholds: {
+        min: Number(minHeatCelsius.toFixed(1)),
+        coolMax: Number(coolThresholdCelsius.toFixed(1)),
+        moderateMax: Number(moderateThresholdCelsius.toFixed(1)),
+        hotMax: Number(extremeThresholdCelsius.toFixed(1)),
+        max: Number(maxHeatCelsius.toFixed(1)),
+      },
       priorityCellCount: ranked.filter((cell) => cell.properties.prioritySignal).length,
       highHeatCellCount: ranked.filter((cell) => cell.properties.highHeat).length,
       openPlantingCellCount: ranked.filter((cell) => cell.properties.plantationCandidate).length,
       landsat: { itemId: thermalItem.id, acquiredAt: thermalItem.properties?.datetime, cloudCoverPct: thermalItem.properties?.['eo:cloud_cover'] },
       sentinel2: { itemId: vegetationItem.id, acquiredAt: vegetationItem.properties?.datetime, cloudCoverPct: vegetationItem.properties?.['eo:cloud_cover'] },
       resolutionNote: 'The bounding box is divided into 4×4 cells. Every valid pixel in each cell is included in the raster statistics; cells are classified relative to this selected city extent. The box extent is geocoder-derived, not an official municipal boundary.',
-      recommendation: worldCoverItems.length ? 'Red cells combine high surface heat, low vegetation, and at least 30% grass or bare/sparse cover in ESA WorldCover 2021. They are candidate zones, not confirmed vacant or plantable parcels; verify access, ownership, utilities, soil, and current land use before planting.' : 'Temperature and vegetation were analyzed, but no land-cover tile covered this extent. Open planting parcels cannot be identified until land-cover data are available.',
+      recommendation: worldCoverItems.length ? 'Cells are colour-coded from Blue (Cool) to Red (Extremely Hot). Highlighted badges mark priority planting zones with high heat, low vegetation, and open plantable ground.' : 'Temperature and vegetation were analyzed, but no land-cover tile covered this extent. Priority planting zones are scored using surface heat and vegetation deficit.',
       landCoverSource: worldCoverItems.length ? 'ESA WorldCover 2021 · 10 m categorical land cover' : undefined,
       landCoverNote: worldCoverItems.length ? 'Open land means mapped grassland or bare/sparse vegetation. WorldCover is a 2021 land-cover baseline; current site conditions must be checked on the ground.' : 'Land-cover coverage was not returned for this city extent; no open-land candidates are marked.' };
     heatMapCache.set(cacheKey, { time: Date.now(), value: result });

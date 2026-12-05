@@ -2,6 +2,8 @@ import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { Activity, AlertCircle, ArrowRight, Check, ChevronDown, CircleAlert, Crosshair, Layers3, LocateFixed, MapPin, RefreshCw, Search, ShieldCheck, Satellite, Trees, Wind, Upload, MessageCircle, Send, X, Flame } from 'lucide-react';
 import { CircleMarker, GeoJSON, MapContainer, TileLayer, Tooltip, useMap, useMapEvents } from 'react-leaflet';
 import type { FeatureCollection } from 'geojson';
+import { HeatmapTreePanel, HeatZoneCounts, SelectedHeatCell } from './components/HeatmapTreePanel';
+import { HEAT_LEVEL_META, HeatLevel } from './utils/treeRecommender';
 
 type Location = { name: string; region?: string; label: string; lat: number; lon: number; bbox: [number, number, number, number]; zoom: number };
 type Layer = 'lst' | 'ndvi' | 'ndbi' | 'truecolor';
@@ -13,8 +15,8 @@ type HeatGreenAnalysis = { available: boolean; reason?: string; solution?: strin
 type Prediction = { available: boolean; reason?: string; solution?: string; model?: string; source: string; observations: Observation[]; vegetation?: Array<{ year: number; date: string; ndvi: number; cloudCoverPct: number }>; heatGreenAnalysis?: HeatGreenAnalysis; predictions?: Array<{ yearsAhead: number; year: number; lstCelsius: number; trendRangeCelsius: [number, number] }>; slopeCelsiusPerYear?: number; meanAbsoluteResidualCelsius?: number; caveat?: string };
 type GeocodeResponse = { results: Location[]; reason?: string };
 type ApiErrorBody = { error?: string; reason?: string; solution?: string };
-type HeatCell = { geometry: GeoJSON.Polygon; properties: { lstCelsius?: number; ndvi?: number; ndbi?: number; heatIntensity?: number; lstPixelCount: number; ndviPixelCount: number; ndbiPixelCount?: number; openLandPct?: number; openLandPixels?: number; builtPixels?: number; waterPixels?: number; treePixels?: number; coverPixels?: number; landCoverAvailable?: boolean; highHeat: boolean; lowVegetation: boolean; prioritySignal: boolean; plantationCandidate?: boolean } };
-type HeatResult = { available: boolean; geojson?: FeatureCollection; pixelCounts: { lst: number; ndvi: number }; meanLstCelsius?: number; meanNdvi?: number; highHeatCellCount?: number; priorityCellCount?: number; openPlantingCellCount?: number; landCoverSource?: string; landCoverNote?: string; recommendation?: string; reason?: string; solution?: string; resolutionNote?: string; landsat?: { acquiredAt?: string }; sentinel2?: { acquiredAt?: string } };
+type HeatCell = { geometry: GeoJSON.Polygon; properties: { row?: number; column?: number; centerLat?: number; centerLon?: number; lstCelsius?: number; ndvi?: number; ndbi?: number; heatIntensity?: number; heatLevel?: HeatLevel; plantingScore?: number; lstPixelCount: number; ndviPixelCount: number; ndbiPixelCount?: number; openLandPct?: number; openLandPixels?: number; builtPixels?: number; waterPixels?: number; treePixels?: number; coverPixels?: number; landCoverAvailable?: boolean; highHeat: boolean; lowVegetation: boolean; prioritySignal: boolean; plantationCandidate?: boolean } };
+type HeatResult = { available: boolean; geojson?: FeatureCollection; pixelCounts: { lst: number; ndvi: number }; meanLstCelsius?: number; meanNdvi?: number; heatThresholds?: { min: number; coolMax: number; moderateMax: number; hotMax: number; max: number }; highHeatCellCount?: number; priorityCellCount?: number; openPlantingCellCount?: number; landCoverSource?: string; landCoverNote?: string; recommendation?: string; reason?: string; solution?: string; resolutionNote?: string; landsat?: { acquiredAt?: string }; sentinel2?: { acquiredAt?: string } };
 type PlantationSuggestions = { answer: string; roadFeatureCount: number; roadFeatures: Array<{ name: string; highway?: string; areaHighway?: string; landuse?: string; access?: string; lanes?: string; center?: { lat: number; lon: number } }>; roadsNote: string; source: string };
 type PlaceOptions = { countries: string[]; states: string[]; cities: string[] };
 type PredictionSeries = { available: boolean; unit: string; past: number; future: number; observations: Array<{ date: string; lstCelsius: number }>; forecasts: Array<{ date: string; lstCelsius: number }>; reason?: string; solution?: string; source?: string; caveat?: string };
@@ -63,9 +65,13 @@ async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try { response = await fetch(url, init); }
   catch { throw new Error('Cannot reach the NetraAI API server. Start both app services with “npm run dev” and reload this page.'); }
+  const raw = await response.text();
+  if (!raw.trim()) {
+    throw new Error(`The API server on port 3001 is not responding (HTTP ${response.status}). Start both services with “npm run dev” and check the server terminal.`);
+  }
   let body: ApiErrorBody & T;
-  try { body = await response.json() as ApiErrorBody & T; }
-  catch { throw new Error('The API server returned an unreadable response. Restart with “npm run dev” and check the server terminal for errors.'); }
+  try { body = JSON.parse(raw) as ApiErrorBody & T; }
+  catch { throw new Error(`The API server returned an unreadable response (HTTP ${response.status}). Restart with “npm run dev” and check the server terminal for errors.`); }
   if (!response.ok) throw new Error(decodeEntities([body.error || body.reason, body.solution].filter(Boolean).join(' ' )) || `Request failed (${response.status})`);
   return body;
 }
@@ -146,6 +152,8 @@ export default function App() {
   const [countriesBusy, setCountriesBusy] = useState(true); const [statesBusy, setStatesBusy] = useState(false); const [statesError, setStatesError] = useState(''); const [citiesError, setCitiesError] = useState(''); const [apiOnline, setApiOnline] = useState<boolean | undefined>();
   const [country, setCountry] = useState(''); const [stateName, setStateName] = useState(''); const [city, setCity] = useState('');
   const [heat, setHeat] = useState<HeatResult>(); const [heatBusy, setHeatBusy] = useState(false); const [heatError, setHeatError] = useState('');
+  const [selectedHeatCell, setSelectedHeatCell] = useState<SelectedHeatCell>();
+  const [highlightPlantingSites, setHighlightPlantingSites] = useState(true);
   const [plantationSuggestions, setPlantationSuggestions] = useState<PlantationSuggestions>(); const [plantationBusy, setPlantationBusy] = useState(false); const [plantationError, setPlantationError] = useState('');
   const [landLat, setLandLat] = useState(''); const [landLon, setLandLon] = useState('');
   const [landResult, setLandResult] = useState<LandAnalysisResult>(); const [landBusy, setLandBusy] = useState(false); const [landError, setLandError] = useState('');
@@ -185,7 +193,7 @@ export default function App() {
 
   async function loadCityHeatMap(event: FormEvent) {
     event.preventDefault(); if (!country || !stateName || !city) return;
-    setHeatBusy(true); setHeatError(''); setHeat(undefined); setPlantationSuggestions(undefined); setPlantationError('');
+    setHeatBusy(true); setHeatError(''); setHeat(undefined); setSelectedHeatCell(undefined); setPlantationSuggestions(undefined); setPlantationError('');
     try { const resolved = await getJson<Location>(`/api/locations/resolve?city=${encodeURIComponent(city)}&state=${encodeURIComponent(stateName)}&country=${encodeURIComponent(country)}`); setLocation(resolved); setQuery(resolved.label); const result = await getJson<HeatResult>(`/api/heatmap?bbox=${encodeURIComponent(resolved.bbox.join(','))}&year=${year}`); if (!result.available) throw new Error([result.reason, result.solution].filter(Boolean).join(' ')); setHeat(result); }
     catch (e) { setHeatError(e instanceof Error ? decodeEntities(e.message) : 'Heat analysis could not be loaded.'); } finally { setHeatBusy(false); }
   }
@@ -253,13 +261,65 @@ export default function App() {
     } catch (error) { setSearchError(error instanceof Error ? error.message : 'Location search failed.'); }
     finally { setSearchBusy(false); }
   }
-  function chooseLocation(next: Location) { setLocation(next); setHeat(undefined); setPlantationSuggestions(undefined); setPlantationError(''); setQuery(next.name === 'Coordinate location' ? next.label : next.name || next.label); setSuggestions([]); setSearchFocused(false); setSearchError(''); setSelected(undefined); setPrediction(undefined); }
+  function chooseLocation(next: Location) { setLocation(next); setHeat(undefined); setSelectedHeatCell(undefined); setPlantationSuggestions(undefined); setPlantationError(''); setQuery(next.name === 'Coordinate location' ? next.label : next.name || next.label); setSuggestions([]); setSearchFocused(false); setSearchError(''); setSelected(undefined); setPrediction(undefined); }
   function pinLocation(lat: number, lon: number) {
     const coordinate = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
-    setHeat(undefined); setPlantationSuggestions(undefined); setPlantationError('');
+    setHeat(undefined); setSelectedHeatCell(undefined); setPlantationSuggestions(undefined); setPlantationError('');
     setLocation({ name: 'Pinned location', label: `Pinned location · ${coordinate}`, lat, lon, bbox: boxAround(lon, lat), zoom: 14 });
     setQuery(coordinate); setSuggestions([]); setSearchFocused(false); setSelected(undefined); setPrediction(undefined); setSearchError('');
   }
+
+  const heatCellsList = useMemo<SelectedHeatCell[]>(() => {
+    if (!heat?.geojson?.features) return [];
+    return heat.geojson.features.map((feature, idx) => {
+      const cell = feature as GeoJSON.Feature<GeoJSON.Polygon, HeatCell['properties']>;
+      const p = cell.properties;
+      const ring = cell.geometry?.coordinates?.[0] || [];
+      const pts = ring.slice(0, -1);
+      const lat = p.centerLat ?? pts.reduce((s, pt) => s + pt[1], 0) / Math.max(1, pts.length);
+      const lon = p.centerLon ?? pts.reduce((s, pt) => s + pt[0], 0) / Math.max(1, pts.length);
+      const lst = p.lstCelsius ?? 0;
+      const heatLevel: HeatLevel = p.heatLevel || (p.highHeat ? 'extreme' : (p.heatIntensity ?? 0) > 0.5 ? 'hot' : 'moderate');
+      return {
+        id: String(feature.id || `${p.row ?? 0}-${p.column ?? idx}`),
+        row: p.row,
+        column: p.column,
+        lat,
+        lon,
+        lstCelsius: lst,
+        ndvi: p.ndvi ?? 0,
+        ndbi: p.ndbi,
+        openLandPct: p.openLandPct,
+        builtPixels: p.builtPixels,
+        waterPixels: p.waterPixels,
+        treePixels: p.treePixels,
+        heatLevel,
+        plantingScore: p.plantingScore ?? 50,
+        plantationCandidate: p.plantationCandidate,
+        prioritySignal: p.prioritySignal,
+      };
+    });
+  }, [heat]);
+
+  const heatZoneCounts = useMemo<HeatZoneCounts>(() => {
+    const counts: HeatZoneCounts = { cool: 0, moderate: 0, hot: 0, extreme: 0, prioritySites: 0 };
+    for (const c of heatCellsList) {
+      counts[c.heatLevel] += 1;
+      if (c.plantationCandidate || c.prioritySignal || (c.plantingScore ?? 0) >= 65) counts.prioritySites += 1;
+    }
+    return counts;
+  }, [heatCellsList]);
+
+  const topPlantingCells = useMemo(
+    () => [...heatCellsList].sort((a, b) => (b.plantingScore ?? 0) - (a.plantingScore ?? 0)).slice(0, 6),
+    [heatCellsList]
+  );
+
+  useEffect(() => {
+    if (topPlantingCells.length > 0 && !selectedHeatCell) {
+      setSelectedHeatCell(topPlantingCells[0]);
+    }
+  }, [topPlantingCells, selectedHeatCell]);
 
   const observations = useMemo(() => [...(prediction?.observations || [])].sort((a, b) => a.year - b.year), [prediction]);
 
@@ -299,17 +359,100 @@ export default function App() {
         {view === 'map' || view === 'heatmap' ? <>
           {location && <MapContainer key={`${location.lat}-${location.lon}`} center={[location.lat, location.lon]} zoom={location.zoom} zoomControl={false} className="map"><TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" /><FitLocation location={location} /><MapPinPicker onPick={pinLocation} />
             {imagery && <TileLayer key={`${layer}-${year}-${imagery.itemId}`} url={imagery.tiles} maxNativeZoom={9} maxZoom={19} opacity={layer === 'truecolor' ? 0.94 : 0.82} attribution={imagery.attribution} />}
-            {view === 'heatmap' && heat?.geojson && <GeoJSON key={`heat-${heat.geojson.features.length}`} data={heat.geojson} style={(feature) => { const p = feature?.properties as HeatCell['properties']; const hotOpenGround = Boolean(p.plantationCandidate); const open = (p.openLandPct || 0) >= 30; const fill = hotOpenGround ? '#22a447' : p.highHeat ? heatRedShade(p.heatIntensity) : open ? '#72bd91' : '#b4c9bb'; return { color: hotOpenGround ? '#08752b' : p.highHeat ? '#9f1239' : open ? '#16803e' : '#71877b', weight: hotOpenGround ? 1.6 : 0.8, fillColor: fill, fillOpacity: hotOpenGround ? 0.82 : p.highHeat ? 0.62 : open ? 0.48 : 0.2 }; }} onEachFeature={(feature, target) => { const p = feature.properties as HeatCell['properties']; const hotOpenGround = Boolean(p.plantationCandidate); const open = (p.openLandPct || 0) >= 30; target.bindPopup(`<b>${hotOpenGround ? 'Open land in high-heat zone · plantation review' : p.highHeat ? 'High heat zone' : open ? 'Open ground for site review' : 'Cell analysis'}</b><br/>Land surface temperature: ${p.lstCelsius?.toFixed(1) ?? 'No data'} °C<br/>Vegetation index (NDVI): ${p.ndvi?.toFixed(3) ?? 'No data'}<br/>Built-up index (NDBI): ${p.ndbi?.toFixed(3) ?? 'No data'}<br/>Open grass/bare cover: ${p.openLandPct === undefined ? 'Land cover unavailable' : `${p.openLandPct}%`}<br/>Built-up pixels: ${p.builtPixels ?? '—'} · water pixels: ${p.waterPixels ?? '—'}<br/>Valid temperature pixels: ${p.lstPixelCount}<br/>Valid vegetation pixels: ${p.ndviPixelCount}`); }} />}
+            {view === 'heatmap' && heat?.geojson && <GeoJSON key={`heat-${heat.geojson.features.length}-${selectedHeatCell?.id || 'none'}-${highlightPlantingSites}`} data={heat.geojson} style={(feature) => {
+              const p = feature?.properties as HeatCell['properties'];
+              const cellId = String(feature?.id || `${p.row ?? 0}-${p.column ?? 0}`);
+              const level: HeatLevel = p.heatLevel || (p.highHeat ? 'extreme' : 'moderate');
+              const meta = HEAT_LEVEL_META[level];
+              const isSelected = selectedHeatCell?.id === cellId;
+              const isPriority = highlightPlantingSites && (Boolean(p.plantationCandidate) || Boolean(p.prioritySignal) || (p.plantingScore ?? 0) >= 65);
+              return {
+                color: isSelected ? '#0f172a' : isPriority ? '#10b981' : meta.border,
+                weight: isSelected ? 3 : isPriority ? 2.2 : 1,
+                dashArray: isPriority && !isSelected ? '5 3' : undefined,
+                fillColor: meta.color,
+                fillOpacity: isSelected ? 0.72 : level === 'extreme' ? 0.62 : level === 'hot' ? 0.56 : 0.48,
+              };
+            }} onEachFeature={(feature, target) => {
+              const p = feature.properties as HeatCell['properties'];
+              const cellId = String(feature.id || `${p.row ?? 0}-${p.column ?? 0}`);
+              const level: HeatLevel = p.heatLevel || (p.highHeat ? 'extreme' : 'moderate');
+              const meta = HEAT_LEVEL_META[level];
+              const ring = (feature.geometry as GeoJSON.Polygon)?.coordinates?.[0] || [];
+              const pts = ring.slice(0, -1);
+              const lat = p.centerLat ?? pts.reduce((s, pt) => s + pt[1], 0) / Math.max(1, pts.length);
+              const lon = p.centerLon ?? pts.reduce((s, pt) => s + pt[0], 0) / Math.max(1, pts.length);
+              target.bindTooltip(`${meta.label} · ${p.lstCelsius?.toFixed(1) ?? '—'} °C · Priority ${p.plantingScore ?? 0}/100 (click to analyse)`);
+              target.on({
+                click: () => {
+                  setSelectedHeatCell({
+                    id: cellId,
+                    row: p.row,
+                    column: p.column,
+                    lat,
+                    lon,
+                    lstCelsius: p.lstCelsius ?? 0,
+                    ndvi: p.ndvi ?? 0,
+                    ndbi: p.ndbi,
+                    openLandPct: p.openLandPct,
+                    builtPixels: p.builtPixels,
+                    waterPixels: p.waterPixels,
+                    treePixels: p.treePixels,
+                    heatLevel: level,
+                    plantingScore: p.plantingScore ?? 50,
+                    plantationCandidate: p.plantationCandidate,
+                    prioritySignal: p.prioritySignal,
+                  });
+                },
+              });
+            }} />}
+            {view === 'heatmap' && highlightPlantingSites && topPlantingCells.slice(0, 4).map((cell, idx) => (
+              <CircleMarker
+                key={`plant-pin-${cell.id}`}
+                center={[cell.lat, cell.lon]}
+                radius={selectedHeatCell?.id === cell.id ? 10 : 7}
+                pathOptions={{
+                  color: '#ffffff',
+                  weight: 2,
+                  fillColor: '#10b981',
+                  fillOpacity: 0.95,
+                }}
+                eventHandlers={{
+                  click: () => setSelectedHeatCell(cell),
+                }}
+              >
+                <Tooltip direction="top" offset={[0, -6]}>
+                  Priority Planting Site #{idx + 1} · {cell.lstCelsius.toFixed(1)} °C · Score {cell.plantingScore}/100
+                </Tooltip>
+              </CircleMarker>
+            ))}
             {showWards && wards?.geojson && <GeoJSON data={wards.geojson} style={{ color: '#3185b8', weight: 1.1, fillOpacity: 0.035 }} onEachFeature={(feature, target) => { const name = String(feature.properties?.name || feature.properties?.['name:en'] || 'Administrative area'); target.bindTooltip(name).on({ click: () => setSelected(name) }); }} />}
             {showPlaces && places.map((place) => { const lat = place.lat ?? place.center?.lat; const lon = place.lon ?? place.center?.lon; return lat && lon ? <CircleMarker key={place.id} center={[lat, lon]} radius={4} pathOptions={{ color: '#d64e43', fillColor: '#d64e43', fillOpacity: 0.8 }} /> : null; })}
             <CircleMarker center={[location.lat, location.lon]} radius={9} pathOptions={{ color: prediction?.heatGreenAnalysis?.prioritySignal ? '#c94c3c' : '#16845f', fillColor: prediction?.heatGreenAnalysis?.prioritySignal ? '#e56b56' : '#36a77b', fillOpacity: 0.92, weight: 3 }}><Tooltip>{prediction?.heatGreenAnalysis?.prioritySignal ? 'Heat and low-vegetation signal' : 'Selected point · click map to move pin'}</Tooltip></CircleMarker>
           </MapContainer>}
-          <div className="map-heading"><div className="live-pill"><i /> {view === 'heatmap' ? 'PIXEL-LEVEL HEAT + NDVI' : 'RECENT SATELLITE DATA'}</div><h1>{location?.name || 'Loading location'}</h1><p>{location?.region || location?.label || 'Search a location'} · {view === 'heatmap' ? 'Select a cell for its pixel statistics' : 'Click map to move pin'}</p></div>
+          <div className="map-heading"><div className="live-pill"><i /> {view === 'heatmap' ? 'HEAT + TREE SUITABILITY' : 'RECENT SATELLITE DATA'}</div><h1>{location?.name || 'Loading location'}</h1><p>{location?.region || location?.label || 'Search a location'} · {view === 'heatmap' ? 'Click any heatmap cell to inspect suitable trees' : 'Click map to move pin'}</p></div>
           <div className="map-controls"><button className="map-control" aria-label="Recenter map" onClick={() => setRefresh((n) => n + 1)}><Crosshair size={16} /></button><button className="map-control active" aria-label="Active map layer"><Layers3 size={16} /></button></div>
           {busy && <div className="map-loading"><span className="spinner" /> Fetching recent imagery for these coordinates</div>}
           {!busy && !imagery && <div className="map-error"><AlertCircle size={18} /><span><strong>Satellite layer unavailable</strong><small>{imageryError || `No clear ${layerMeta[layer].label} scene found for ${year}.`}</small></span></div>}
           {selected && <div className="ward-card"><button className="close-card" onClick={() => setSelected(undefined)} aria-label="Close panel">×</button><div className="eyebrow">SELECTED BOUNDARY</div><h2>{selected}</h2><p>OSM boundaries are community mapped. Confirm them with the local authority before using them for official ward reporting.</p></div>}
-          {view === 'heatmap' && heat && <div className="heat-summary"><strong>City pixel scan</strong><span>Mean surface temperature: {heat.meanLstCelsius?.toFixed(1) ?? '—'} °C</span><span>Mean NDVI: {heat.meanNdvi?.toFixed(3) ?? '—'}</span><span>High-heat cells: {heat.highHeatCellCount ?? 0} · high heat + low vegetation: {heat.priorityCellCount ?? 0} · open-land planting zones within high heat: {heat.openPlantingCellCount ?? 0}</span><span>Valid pixels: {heat.pixelCounts.lst.toLocaleString()} LST · {heat.pixelCounts.ndvi.toLocaleString()} NDVI</span><span>{heat.landCoverSource || 'Land-cover API unavailable'}: red shades = hotter cells; green = open land within high-heat cells; pale green = other mapped open land.</span><span className="planting-recommendation">{heat.recommendation}</span><small>{heat.landCoverNote}</small><small>{heat.resolutionNote}</small></div>}
+          {view === 'heatmap' && heat && <div className="heat-summary">
+            <div className="heat-summary-head">
+              <strong>Heat &amp; Planting Legend</strong>
+              <label className="highlight-toggle">
+                <input type="checkbox" checked={highlightPlantingSites} onChange={(e) => setHighlightPlantingSites(e.target.checked)} />
+                <span>Priority pins</span>
+              </label>
+            </div>
+            <div className="heat-legend-tiers">
+              <span className="tier-chip cool"><i /> Cool {heat.heatThresholds ? `(≤${heat.heatThresholds.coolMax}°C)` : ''}</span>
+              <span className="tier-chip moderate"><i /> Moderate {heat.heatThresholds ? `(≤${heat.heatThresholds.moderateMax}°C)` : ''}</span>
+              <span className="tier-chip hot"><i /> Hot {heat.heatThresholds ? `(≤${heat.heatThresholds.hotMax}°C)` : ''}</span>
+              <span className="tier-chip extreme"><i /> Extreme {heat.heatThresholds ? `(>${heat.heatThresholds.hotMax}°C)` : ''}</span>
+            </div>
+            <span className="priority-legend-note"><i className="green-dot" /> Emerald markers = top priority planting zones</span>
+            <span>Mean LST: <strong>{heat.meanLstCelsius?.toFixed(1) ?? '—'} °C</strong> · Mean NDVI: <strong>{heat.meanNdvi?.toFixed(3) ?? '—'}</strong></span>
+            <small>{heat.pixelCounts.lst.toLocaleString()} LST px · {heat.landCoverSource || 'WorldCover unavailable'}</small>
+          </div>}
           {imagery && view === 'map' && <div className="legend-card"><div className="legend-title"><i style={{ background: layerMeta[layer].color }} />{imagery.legend.title}<span className="unit">{imagery.legend.unit}</span></div><div className={`legend-gradient legend-${layer}`} /><div className="legend-range"><span>{imagery.legend.min}</span><span>{imagery.legend.max}</span></div><div className="imagery-date">Captured {imagery.acquiredAt ? new Date(imagery.acquiredAt).toLocaleDateString() : 'date unavailable'} · {Number(imagery.cloudCoverPct || 0).toFixed(1)}% scene cloud</div>{imagery.note && <div className="thermal-note">{imagery.note}</div>}</div>}
           <div className="map-attribution">{imagery?.attribution || '© OpenStreetMap contributors'} · {wards?.wardCount ? `${wards.wardCount} mapped boundaries` : 'Boundaries vary by area'}</div>
           {showWards && wards?.unavailable && <div className="source-warning"><CircleAlert size={15} /><span><strong>{wards.reason}</strong><small>{wards.solution}</small></span></div>}
@@ -328,20 +471,21 @@ export default function App() {
         </div>}
       </section>
 
-      <aside className="insights">
-        {view === 'heatmap' ? <>
-          <div className="insights-header"><div><div className="eyebrow">PLANTING PLAN</div><h2>Suggestions</h2></div><span className="live-tag"><Trees size={13} /> AI + MAP DATA</span></div>
-          <div className="snapshot-note"><Satellite size={16} /><span>Uses this city’s Landsat heat pixels, Sentinel-2 vegetation, ESA land cover, and nearby OpenStreetMap roads.</span></div>
-          <div className="planting-suggestions-card">
-            <div className="planting-signal-grid"><span>High-heat cells<strong>{heat?.highHeatCellCount ?? '—'}</strong></span><span>Open land in heat<strong>{heat?.openPlantingCellCount ?? '—'}</strong></span></div>
-            <button className="primary-action suggestion-action" disabled={!heat?.geojson || heatBusy || plantationBusy} onClick={generatePlantationSuggestions}>{plantationBusy ? 'Reviewing map and road data…' : plantationSuggestions ? 'Refresh suggestions' : 'Suggest planting sites'}</button>
-            {!heat?.geojson && <p className="small-help">Select a country, region, and city, then run the heat analysis to enable suggestions.</p>}
-            {plantationError && <p className="inline-error">{plantationError}</p>}
-            {plantationSuggestions && <div className="planting-suggestion-result"><div className="suggestion-source"><strong>{plantationSuggestions.roadFeatureCount} nearby mapped road or green-strip features</strong><small>{plantationSuggestions.roadsNote}</small></div><p>{plantationSuggestions.answer}</p>{plantationSuggestions.roadFeatures.length > 0 && <details><summary>Nearby mapped features</summary><ul>{plantationSuggestions.roadFeatures.slice(0, 8).map((road, index) => <li key={`${road.name}-${index}`}><strong>{road.name}</strong><small>{road.highway || road.areaHighway || road.landuse || 'mapped feature'}{road.lanes ? ` · ${road.lanes} lanes` : ''}</small></li>)}</ul></details>}<small className="suggestion-footnote">AI suggestions are planning leads only. Confirm parcel status, municipal right-of-way, safe setbacks, utilities, visibility, root space, drainage, and traffic access before planting.</small></div>}
-            <div className="suggestion-road-guidance"><strong>Roadside and median guidance</strong><p>Consider only a verified planted verge or separated median. Never plant in the traveled roadway; confirm right-of-way, sightlines, buried utilities, pedestrian access, and traffic safety with the road authority.</p></div>
-          </div>
-          <div className="integrity-footer"><span className="live-dot" /> Suggestions use fetched evidence</div>
-        </> : <>
+      <aside className={`insights ${view === 'heatmap' ? 'insights-wide' : ''}`}>
+        {view === 'heatmap' ? (
+          <HeatmapTreePanel
+            hasHeatmap={Boolean(heat?.geojson)}
+            heatBusy={heatBusy}
+            selectedCell={selectedHeatCell}
+            zoneCounts={heatZoneCounts}
+            topCells={topPlantingCells}
+            onSelectCell={setSelectedHeatCell}
+            plantationBusy={plantationBusy}
+            plantationError={plantationError}
+            plantationSuggestions={plantationSuggestions}
+            onGenerateAiPlan={generatePlantationSuggestions}
+          />
+        ) : <>
           <div className="insights-header"><div><div className="eyebrow">CURRENT LOCATION</div><h2>{location?.name || 'Loading…'}</h2></div><span className="live-tag"><i /> LIVE</span></div>
           <div className="snapshot-note"><Satellite size={16} /><span>Results use a nearby search area centered on <strong>{location ? `${location.lat.toFixed(3)}, ${location.lon.toFixed(3)}` : 'the selected location'}</strong>.</span></div>
           <article className="insight-card"><div className="card-label"><span>ACTIVE SATELLITE LAYER</span><Satellite size={15} /></div><strong className="layer-value">{layerMeta[layer].label}</strong><div className="card-foot">{imagery?.collection || (busy ? 'Searching satellite catalog…' : imageryError ? 'Catalog request failed' : 'No matching scene')}<span>{imagery?.acquiredAt ? new Date(imagery.acquiredAt).toLocaleDateString() : '—'}</span></div>{imageryError && !busy && <div className="mini-warning">{imageryError}</div>}<a className="source-link" href="https://planetarycomputer.microsoft.com/explore" target="_blank" rel="noreferrer">Browse satellite catalog ↗</a></article>
